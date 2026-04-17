@@ -5,15 +5,16 @@ import android.util.Base64
 import android.util.Log
 import com.openclaw.assistant.BuildConfig
 import com.google.firebase.crashlytics.FirebaseCrashlytics
+import com.google.crypto.tink.BinaryKeysetWriter
 import com.google.crypto.tink.CleartextKeysetHandle
-import com.google.crypto.tink.JsonKeysetWriter
 import com.google.crypto.tink.KeyTemplates
 import com.google.crypto.tink.KeysetHandle
 import com.google.crypto.tink.PublicKeySign
-import com.google.crypto.tink.config.TinkConfig
+import com.google.crypto.tink.proto.Ed25519PrivateKey
 import com.google.crypto.tink.integration.android.AndroidKeysetManager
+import com.google.crypto.tink.proto.Ed25519PublicKey
+import com.google.crypto.tink.proto.Keyset
 import com.google.crypto.tink.signature.SignatureConfig
-import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 
@@ -24,6 +25,35 @@ class DeviceIdentity(context: Context) {
         private const val PREF_FILE_NAME = "device_identity_prefs"
         private const val KEYSET_NAME = "device_identity_keyset_v2"
         private const val MASTER_KEY_URI = "android-keystore://device_identity_master_key"
+        private val HEX_CHARS = "0123456789abcdef".toCharArray()
+
+        internal fun extractRawPublicKey(keysetBytes: ByteArray): ByteArray? {
+            val keyset = Keyset.parseFrom(keysetBytes)
+            val primaryKeyId = keyset.primaryKeyId
+            val candidateKeys = buildList {
+                keyset.keyList.firstOrNull { it.keyId == primaryKeyId }?.let(::add)
+                keyset.keyList.forEach { key ->
+                    if (key.keyId != primaryKeyId) add(key)
+                }
+            }
+
+            for (key in candidateKeys) {
+                val keyData = key.keyData
+                when {
+                    keyData.typeUrl.endsWith("Ed25519PublicKey") -> {
+                        val rawKey = Ed25519PublicKey.parseFrom(keyData.value).keyValue.toByteArray()
+                        if (rawKey.size == 32) return rawKey
+                    }
+                    keyData.typeUrl.endsWith("Ed25519PrivateKey") -> {
+                        val privateKey = Ed25519PrivateKey.parseFrom(keyData.value)
+                        val rawKey = privateKey.publicKey.keyValue.toByteArray()
+                        if (rawKey.size == 32) return rawKey
+                    }
+                }
+            }
+
+            return null
+        }
     }
 
     private var signer: PublicKeySign? = null
@@ -56,66 +86,56 @@ class DeviceIdentity(context: Context) {
 
     private fun extractPublicKey(handle: KeysetHandle) {
         try {
-            val publicHandle = handle.getPublicKeysetHandle()
-            val outputStream = ByteArrayOutputStream()
-            // Using CleartextKeysetHandle to export public key is safe and necessary here
-            // because we need the raw key bytes for the protocol, not just a Tink primitive.
-            CleartextKeysetHandle.write(
-                publicHandle, 
-                JsonKeysetWriter.withOutputStream(outputStream)
-            )
-            
-            val jsonStr = outputStream.toString("UTF-8")
-            val json = JSONObject(jsonStr)
-            val keys = json.getJSONArray("key")
-            
-            if (keys.length() > 0) {
-                // Find the primary key if possible, or just take the first one
-                val primaryKeyId = json.optLong("primaryKeyId")
-                var keyObj: JSONObject? = null
-                
-                for (i in 0 until keys.length()) {
-                    val k = keys.getJSONObject(i)
-                    if (k.optLong("keyId") == primaryKeyId) {
-                        keyObj = k
-                        break
-                    }
-                }
-                if (keyObj == null) keyObj = keys.getJSONObject(0)
+            Log.d(TAG, "extractPublicKey: starting")
+            val rawKey =
+                extractRawPublicKeyViaPublicHandle(handle)
+                    ?: extractRawPublicKeyViaPrivateHandle(handle)
+                    ?: throw IllegalStateException("missing ed25519 public key")
 
-                val keyData = keyObj!!.getJSONObject("keyData")
-                val typeUrl = keyData.getString("typeUrl")
-                
-                if (typeUrl.endsWith("Ed25519PublicKey")) {
-                    val valBase64 = keyData.getString("value")
-                    val protoBytes = Base64.decode(valBase64, Base64.DEFAULT)
-                    
-                    // Ed25519PublicKey proto: [08 00 12 20 <32 bytes>]
-                    // We need the last 32 bytes
-                    if (protoBytes.size >= 32) {
-                         val rawKey = protoBytes.copyOfRange(protoBytes.size - 32, protoBytes.size)
-                         
-                         // Base64Url encode without padding for transport
-                         publicKeyBase64Url = Base64.encodeToString(
-                             rawKey, 
-                             Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP
-                         )
-                         
-                         // Device ID is SHA-256 of raw public key
-                         val digest = MessageDigest.getInstance("SHA-256")
-                         val hash = digest.digest(rawKey)
-                         deviceId = bytesToHex(hash)
-                         
-                         Log.d(TAG, "Initialized deviceId=$deviceId")
-                    }
-                }
-            }
+            publicKeyBase64Url = Base64.encodeToString(
+                rawKey,
+                Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP
+            )
+
+            val digest = MessageDigest.getInstance("SHA-256")
+            val hash = digest.digest(rawKey)
+            deviceId = bytesToHex(hash)
+
+            Log.d(TAG, "Initialized deviceId=$deviceId")
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to extract public key: ${e.message}")
+            Log.e(TAG, "Failed to extract public key", e)
             if (BuildConfig.FIREBASE_ENABLED) {
                 FirebaseCrashlytics.getInstance().recordException(e)
             }
         }
+    }
+
+    private fun extractRawPublicKeyViaPublicHandle(handle: KeysetHandle): ByteArray? {
+        return try {
+            Log.d(TAG, "extractRawPublicKeyViaPublicHandle: obtaining public handle")
+            val publicHandle = handle.getPublicKeysetHandle()
+            val outputStream = ByteArrayOutputStream()
+            CleartextKeysetHandle.write(
+                publicHandle,
+                BinaryKeysetWriter.withOutputStream(outputStream)
+            )
+            Log.d(TAG, "extractRawPublicKeyViaPublicHandle: exported ${outputStream.size()} bytes")
+            extractRawPublicKey(outputStream.toByteArray())
+        } catch (e: Exception) {
+            Log.w(TAG, "Public handle extraction failed, falling back to private keyset", e)
+            null
+        }
+    }
+
+    private fun extractRawPublicKeyViaPrivateHandle(handle: KeysetHandle): ByteArray? {
+        Log.d(TAG, "extractRawPublicKeyViaPrivateHandle: exporting private handle")
+        val outputStream = ByteArrayOutputStream()
+        CleartextKeysetHandle.write(
+            handle,
+            BinaryKeysetWriter.withOutputStream(outputStream)
+        )
+        Log.d(TAG, "extractRawPublicKeyViaPrivateHandle: exported ${outputStream.size()} bytes")
+        return extractRawPublicKey(outputStream.toByteArray())
     }
 
     fun sign(data: String): String? {
@@ -191,8 +211,6 @@ class DeviceIdentity(context: Context) {
     private fun normalizeMetadataField(value: String): String {
         return value.filter { it.code in 0x20..0x7E }.lowercase()
     }
-
-    private val HEX_CHARS = "0123456789abcdef".toCharArray()
 
     // ⚡ Bolt Optimization: Replaced `joinToString("") { "%02x".format(it) }`
     // with a manual CharArray approach. Reduces byte-to-hex formatting time by ~26x
